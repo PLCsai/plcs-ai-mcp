@@ -75,8 +75,21 @@ name: AI Code Review
 # Prereqs (one-time, outside this workflow file):
 #   * Install the Claude GitHub App on the org/repo (grants the claude[bot] OIDC
 #     identity so use_sticky_comment can post/update as itself).
-#   * Add the CODE_REVIEW_ANTHROPIC_API_KEY repo secret (a dedicated key so this
-#     reviewer's spend is isolable in the Anthropic console for cost tracking).
+#   * Make sure the CODE_REVIEW_CLAUDE_CODE_OAUTH_TOKEN org secret reaches this
+#     repo. The reviewer bills a dedicated Claude Team seat, not an API key: the
+#     token is minted with `claude setup-token` while signed in as that seat's
+#     account (minting it from a person's account bills their usage limits
+#     instead — setup-token doesn't check which org you're in), and the seat's
+#     extra usage covers overflow at API rates. The token lasts one year and isn't
+#     refreshed; an expired or revoked token fails every review (red required
+#     check), so re-mint before expiry. Never also pass anthropic_api_key: in -p
+#     mode an API key silently outranks the OAuth token. THIS REPO IS PUBLIC: an
+#     org secret scoped to "private repositories" silently resolves to the empty
+#     string here, and the action then fails env validation ~20s in. Verify with
+#     `gh api /repos/OWNER/REPO/actions/organization-secrets` before trusting a
+#     green check — the self-workflow and Dependabot skips conclude green without
+#     ever calling the model, so an unwired token can hide until the repo's first
+#     substantive PR.
 #   * Add `ai-review-results` to the main ruleset's required_status_checks so the
 #     verdict actually gates merge.
 
@@ -260,7 +273,7 @@ jobs:
                 dependabotOnly = false;
               }
             }
-            // THIS REPO IS PUBLIC, so a PR from a fork gets neither the API key
+            // THIS REPO IS PUBLIC, so a PR from a fork gets neither the OAuth token
             // nor `id-token: write` — GitHub withholds both from a fork-triggered
             // `pull_request` run. The model call therefore CANNOT run, and letting
             // the job try would wedge every community PR behind a permanently red
@@ -270,7 +283,7 @@ jobs:
             //
             // This is also why the workflow must never be switched to
             // `pull_request_target` to "fix" the reviewer not commenting on forks:
-            // that trigger runs untrusted code in the base context WITH the API key
+            // that trigger runs untrusted code in the base context WITH the OAuth token
             // and a write-scoped token, handing an anonymous attacker both our
             // model budget and repo write. The safe version of that fix is this
             // skip. Fork PRs still get a human — the ruleset requires an approval.
@@ -417,7 +430,7 @@ jobs:
         if: steps.size.outputs.proceed == 'true'
         uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
-          anthropic_api_key: ${{ secrets.CODE_REVIEW_ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CODE_REVIEW_CLAUDE_CODE_OAUTH_TOKEN }}
           # One comment, updated in place across pushes (needs claude[bot] auth,
           # provided by the Claude GitHub App via the OIDC step above).
           use_sticky_comment: true
