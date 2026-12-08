@@ -31,11 +31,11 @@ name: Require PR review
 # exists so an honest edit to the gate, such as a Dependabot pin bump, still gets
 # a person's look. Recorded in Linear RD-1237's Decisions (2026-12-08).
 #
-# FAILS CLOSED, WITHOUT WEDGING. If the PR's files or commits can't be read, it
-# posts `error` and fails the job, so a re-run clears it. A PR with 250 or more
-# commits (the most `pulls.listCommits` returns) needs an approval. Right after
-# a push the commit list can briefly lag the head, so it retries 3 times, 5 s
-# apart, before posting `error`.
+# FAILS CLOSED, WITHOUT WEDGING. If the PR's files, commits or reviews can't be
+# read, it posts `error` and fails the job, so a re-run clears it. A PR with 250
+# or more commits (the most `pulls.listCommits` returns) needs an approval.
+# Right after a push the commit list can briefly lag the head, so it retries 3
+# times, 5 s apart, before posting `error`.
 #
 # FORK PRs. GitHub gives a run triggered from a fork a read-only token in a
 # public repo, so this job can't post the status there and fails. The PR stays
@@ -181,9 +181,16 @@ jobs:
               }
             }
 
-            const reviews = await github.paginate(github.rest.pulls.listReviews, {
-              owner, repo, pull_number: pr.number, per_page: 100,
-            });
+            let reviews;
+            try {
+              reviews = await github.paginate(github.rest.pulls.listReviews, {
+                owner, repo, pull_number: pr.number, per_page: 100,
+              });
+            } catch (e) {
+              await setStatus('error', `Cannot list this PR's reviews (${e.status ?? '?'})`);
+              core.setFailed(`Cannot list this PR's reviews (${e.status ?? '?'}: ${e.message}). Failing closed.`);
+              return;
+            }
 
             // Latest terminal review state per reviewer, skipping excluded logins.
             // COMMENTED reviews are ignored so they don't clobber an approval.

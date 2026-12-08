@@ -12,9 +12,9 @@ updates:
     cooldown:
       # Wait this many days after a release before opening the bump PR, so a
       # compromised or yanked fresh release has time to be caught. A Dependabot
-      # PR whose commits are all Dependabot's merges without a human approval
-      # (require-pr-review.yml), and this delay is part of what makes that
-      # acceptable. Cooldown applies to version updates only; security
+      # PR whose commits are all Dependabot's can merge without a human
+      # approval (require-pr-review.yml), and this delay is part of what makes
+      # that acceptable. Cooldown applies to version updates only; security
       # (advisory-driven) updates are not delayed.
       default-days: 7
     open-pull-requests-limit: 3
