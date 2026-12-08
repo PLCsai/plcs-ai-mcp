@@ -287,7 +287,9 @@ jobs:
             // that trigger runs untrusted code in the base context WITH the OAuth token
             // and a write-scoped token, handing an anonymous attacker both our
             // model budget and repo write. The safe version of that fix is this
-            // skip. Fork PRs still get a human — require-pr-review.yml requires an approval.
+            // skip. A fork PR can't merge as-is either: require-pr-review.yml can't
+            // post its status from a fork's read-only token (see the FORK PRs note
+            // in its header), so a maintainer re-opens it from a branch here.
             //
             // Checked before the size guard on purpose: an oversize fork PR should
             // skip green rather than go red, since no review was ever possible and

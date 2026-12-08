@@ -133,7 +133,7 @@ Report `mergeable`/`mergeStateStatus` from Step 1 plus the check summary.
 - **`require-review` red on a Dependabot PR** means the gate wants a person, for one of two reasons. Either a non-Dependabot commit is on the branch, or the PR changes the gate's own file, `.github/workflows/require-pr-review.yml` (a github-script bump does). The status description says which. Either way it needs a person's approval. That isn't a bump failure, so it doesn't make the verdict `needs-work`, but name it and its reason in the review.
 - Pending checks don't change the verdict. The merge check waits for them separately.
 
-**Unattended:** read `.runner/input/checks.json` (the same `gh pr checks` JSON) and `.runner/input/commits.json`. The check JSON has no "required" flag, so decide by name, as above. Every commit must be authored by Dependabot (`dependabot[bot]`). A commit by anyone else is a person's change riding on the bump, and it means at most `look`. Name the commit.
+**Unattended:** read `.runner/input/checks.json` (the same `gh pr checks` JSON) and `.runner/input/commits.json`. The check JSON has no "required" flag, so decide by name, as above. Every commit must be Dependabot's own, by the same definition the review gate uses: author login `dependabot[bot]`, committer login `web-flow`, and a verified signature. Any other commit is a person's change riding on the bump, and it means at most `look`. Name the commit. If `commits.json` lacks the committer or the verification for a commit, that commit can't be confirmed as Dependabot's: cap at `look` and name the gap.
 
 ## Step 7 — Report, post the summary comment & hand off
 

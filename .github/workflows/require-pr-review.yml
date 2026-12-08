@@ -34,8 +34,9 @@ name: Require PR review
 # FAILS CLOSED, WITHOUT WEDGING. If the PR's files, commits or reviews can't be
 # read, it posts `error` and fails the job, so a re-run clears it. A PR with 250
 # or more commits (the most `pulls.listCommits` returns) needs an approval.
-# Right after a push the commit list can briefly lag the head, so it retries 3
-# times, 5 s apart, before posting `error`.
+# Right after a push the commit list can briefly lag the head, so until the list
+# contains the head commit it retries 3 times, 5 s apart, then posts `error`.
+# It checks membership, not position, because the list's order isn't promised.
 #
 # FORK PRs. GitHub gives a run triggered from a fork a read-only token in a
 # public repo, so this job can't post the status there and fails. The PR stays
@@ -130,7 +131,8 @@ jobs:
             const touchesSelf = touched(SELF_PATH);
 
             // Only a Dependabot PR can be exempt, so only its commits need reading.
-            // Right after a push the list can briefly lag the head, so retry
+            // Right after a push the list can briefly lag the head, so retry until
+            // it contains the head commit (anywhere: its order isn't promised)
             // before failing closed.
             const isDependabotPr = author === DEPENDABOT;
             let commits = [];
@@ -145,10 +147,10 @@ jobs:
                   core.setFailed(`Cannot list this PR's commits (${e.status ?? '?'}: ${e.message}). Failing closed.`);
                   return;
                 }
-                if (commits.length >= COMMIT_CAP || commits.at(-1)?.sha === sha) break;
+                if (commits.length >= COMMIT_CAP || commits.some((c) => c.sha === sha)) break;
                 if (attempt === 3) {
-                  await setStatus('error', 'The commit list does not reach the PR head; re-run this job.');
-                  core.setFailed('The commit list does not end at the PR head after 3 tries. Failing closed.');
+                  await setStatus('error', 'The commit list does not contain the PR head; re-run this job.');
+                  core.setFailed('The commit list does not contain the PR head after 3 tries. Failing closed.');
                   return;
                 }
                 await new Promise((r) => setTimeout(r, 5000));
