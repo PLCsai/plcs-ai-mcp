@@ -1,0 +1,196 @@
+---
+name: review-dependabot-pr
+description: Review Dependabot version-bump PRs for safety before merge. Takes an optional PR number; with no args it scans every open dependabot[bot] PR. This repo's only ecosystem is github-actions, so each PR bumps SHA-pinned actions in .github/workflows/. For each bumped action it reads the embedded release notes, checks for breaking changes and for changed action inputs or defaults, and flags repo-specific coupling (claude-code-action's read-only reviewer setup, the review gate's own workflow file, the hand-pinned TruffleHog image). It posts its final findings summary as a PR comment, then hands off to merge. With --unattended (used by the eng-automation runner, which has no GitHub credentials) it reads the runner's prefetched inputs from .runner/input/ instead of calling gh and writes .runner/output/review.md and verdict.json instead of posting. Doesn't merge, push, or edit code. Use when invoked via /review-dependabot-pr or asked to "review the dependabot PR", "check the action bumps", or "are these bumps safe".
+argument-hint: "[PR number] [--unattended]   (omit the number to scan all open Dependabot PRs; --unattended needs one)"
+allowed-tools: Bash(gh *) Bash(git *) Bash(grep *) Bash(jq *) Read Grep Glob WebFetch
+---
+
+# Review a Dependabot PR
+
+This repo holds a README and the MCP registry manifest (`server.json`); its only pinned dependencies are the GitHub Actions its workflows use, each pinned to a commit SHA with a `# vX.Y.Z` comment. `.github/dependabot.yml` enables the `github-actions` ecosystem only: one grouped `actions` PR a month, with a 7-day cooldown, so every version here has been public for at least a week. Majors are not excluded, so an action's major can arrive in the group. The baseline expectation is "safe". This skill's job is to *confirm* that against each action's release notes, and to catch what can still bite: a changed input or default that alters a workflow under an unchanged `with:` block, a breaking change in a major, or a bump that lands on the review gate's own file.
+
+**No code changes.** Don't merge, push, or edit the tree. The one write this skill makes is posting its final findings summary as a comment on the PR (Step 7): the *same* report you present to the user, verbatim. Not a further-condensed digest of it, and not the full exploratory review (raw release-note dumps, tool output, the reasoning you worked through in Steps 2–6). In unattended mode the only writes are the two files in `.runner/output/`, and the dispatcher posts the comment.
+
+**Shell form.** Worktree sessions refuse compound `git` commands (`cd … && git …`, `git … > file` inside a chain). Run each `git` call as its own plain command from the working directory.
+
+## Modes
+
+- **Interactive** (default): the steps below as written. They use `gh`, post the summary as a PR comment, and hand off to the user.
+- **Unattended** (`<N> --unattended`): the eng-automation runner's judge step. The dispatcher has already fetched everything from GitHub into `.runner/input/` at the repository root, and this session has no GitHub credentials. **Don't call `gh`.** Each step's **Unattended** paragraph names the input file that replaces its command. Steps 3–5 are the same in both modes. The output is two files in `.runner/output/` (Step 7); nothing is posted, and there's no hand-off. A PR number is required: unattended mode reviews exactly one PR and never scans.
+
+  | Input (`.runner/input/`) | Replaces | Used in |
+  |---|---|---|
+  | `pr.json` (`gh pr view --json` output), `body.md` | `gh pr view` | Step 1 |
+  | `diff.patch`, `files.json` | `gh pr diff` | Steps 2–3 |
+  | `action-defaults.txt` | the `action.yml` fetch in Step 3 | Step 3 |
+  | `checks.json`, `commits.json` | `gh pr checks` | Step 6 |
+  | `prior-review.md` (only when one exists) | the comment lookup | Step 7, as context |
+
+  **Fail closed.** If an input that a step needs is missing or doesn't parse, that step can't be confirmed: name the gap in the review and cap the verdict at `look` (see "What `safe` requires", Step 7). The exception is Step 1's guard, which writes nothing at all.
+
+## Step 1 — Resolve the target PR(s)
+
+```bash
+gh repo view --json owner,name -q '.owner.login + "/" + .name'   # OWNER/REPO
+```
+
+- **Arg given** → that one PR number.
+- **No arg** → scan all open Dependabot PRs:
+  ```bash
+  gh pr list --author "app/dependabot" --state open --json number,title,url
+  ```
+  If none, say so and stop. Otherwise review each in turn (the steps below are per-PR). **Finish one PR completely, through posting its Step 7 comment, before starting the next**, so one PR's details can't bleed into another's summary.
+
+For each PR, pull metadata and the body (the body carries the release notes and can be large; save it to your session scratchpad dir, `$SCRATCH` below, and read it from there):
+
+```bash
+gh pr view "$N" --json number,title,headRefName,headRefOid,mergeable,mergeStateStatus,labels,author,files
+gh pr view "$N" --json body -q .body > "$SCRATCH/dependabot-$N.md"
+```
+
+Confirm it's actually a Dependabot PR: `author.login == app/dependabot` **and** `headRefName` starts `dependabot/`. Check the author explicitly (not just `is_bot`, which matches any bot); a branch merely *named* `dependabot/…`, or one pushed by a different bot, must not pass this guard. If a human PR number was passed by mistake, say so and stop.
+
+**Unattended:** read `.runner/input/pr.json` for the metadata and `.runner/input/body.md` for the body. Apply the same guard, and also require `pr.json`'s `number` to equal N. If the guard fails, or `pr.json` is missing or doesn't parse, write **nothing** to `.runner/output/` and stop. The dispatcher treats a job with no output as failed.
+
+Then check `mergeable`. If it is `CONFLICTING`, Dependabot has to rebase the branch before anything else is worth reviewing. Write only `.runner/output/verdict.json`:
+
+```json
+{"pr": N, "head": "<pr.json headRefOid>", "verdict": "recreate", "requested_actions": ["dependabot-recreate"]}
+```
+
+Write no `review.md`, and stop. `UNKNOWN` (GitHub hasn't computed it yet) doesn't change anything here; the merge check gates on mergeability separately.
+
+## Step 2 — Extract the bump list
+
+The body's `| Package | From | To |` table is the list. Cross-check it against the `uses: <owner>/<repo>[/<path>]@<sha> # vX.Y.Z` lines the diff changes (`gh pr diff "$N"`; unattended: `.runner/input/diff.patch`). Every changed `uses:` line needs a row, and every row needs a changed line. A bumped action that one side lacks means the list can't be confirmed: name it and cap at `look`. Check that each new SHA's `# vX.Y.Z` comment names the version the table says it moved to; a comment that disagrees is a finding.
+
+**Other ecosystems.** This skill has a review path for github-actions only, the one ecosystem this repo's `dependabot.yml` enables. A PR in any other ecosystem gets at most `look`. Still read its changelogs and report them. <!-- repo-specific: the ecosystems this repo's dependabot.yml enables -->
+
+Classify each bump's semver delta:
+
+- **patch** / **minor**: read the notes for behavior changes and changed defaults.
+- **major**: expected here now and then (majors aren't excluded). Review it as a breaking change: read the migration notes, and check the action's runtime (`runs.using`, such as a Node version change) and every removed or renamed input against how our workflows call it.
+
+## Step 3 — Per-action safety review
+
+For each bump, read its section in the saved body (unattended: `.runner/input/body.md`). Dependabot embeds `Release notes`, `Changelog`, and `Commits` in `<details>` blocks under "Updates `<action>` from A to B". Judge each on:
+
+- **Breaking / behavior changes** in the range: removed or renamed inputs and outputs, changed defaults, runtime changes, changed permissions it needs. Notes that say only "fix"/"chore"/"deps" are the safe common case; say so briefly and move on.
+- **Truncation.** Dependabot truncates long notes. If a section is cut off or missing, or a bump spans many intermediate versions, `WebFetch` the action's GitHub releases or `CHANGELOG.md` for the missing range before judging. If the fetch fails or comes back without that range, the gap stays open. Name it in the summary; it rules out `safe` (Step 7).
+
+While reading, note anything that looks like an adoption candidate for Step 5, one line each. Don't chase them yet.
+
+**Action input defaults → a workflow's behavior changes under an unchanged `with:` block.** For each bumped action, compare its `action.yml` inputs between the old and new SHA. An added or removed input, or a changed `default:`, means `look`. Name the input and whether our workflows set it (`grep -rn "<owner>/<repo>" .github/`). Also read the release notes in the range for a default that changed *in the action's code*. Those don't show in `action.yml`: claude-code-action 1.0.273 began running `prompt` runs in auto mode by default with no input change. A default here means what the action does when nothing is set: permission or tool-access mode, model, effort, timeouts, which events or actors it runs for, what it posts to the PR or repository. A changed default means `look` unless a workflow already sets that behavior explicitly, which you name at `file:line`. "It doesn't affect us" is not an exemption, because misjudging that is exactly the 1.0.273 failure. Any other behavior change, such as a bug fix or changed internals, is judged like any changelog entry, against how our workflows use the action.
+- **Interactive:** take the old and new SHA from each `uses:` pair in `gh pr diff "$N"`, then fetch both files (try `action.yaml` if `action.yml` 404s):
+  ```bash
+  gh api -H "Accept: application/vnd.github.raw" "repos/<owner>/<repo>/contents/<path/>action.yml?ref=<sha>"
+  ```
+- **Unattended:** read `.runner/input/action-defaults.txt`, the dispatcher's diff of the same inputs. If it's missing, cap the verdict at `look`.
+
+**Repo-specific coupling: where a "safe" bump actually bites here.** Derive the current set at review time rather than trusting this list:
+
+```bash
+grep -rn "uses:" .github/workflows/                                   # every action and where it's used
+grep -n "claude_args\|permission-mode\|allowedTools" .github/workflows/claude-review.yml
+grep -rn "trufflehog" .github/workflows/
+```
+
+The standing cases today, as illustrations of what each check catches:
+
+- **`anthropics/claude-code-action` → the reviewer's read-only guarantee.** `claude-review.yml` runs it with an `--allowedTools` allowlist that holds only under `--permission-mode default` (its header explains why). Any change in the range to permission modes, tool handling, `claude_args` parsing, or what the action posts is a coupling flag; answer in the summary whether the allowlist still binds. The action refuses to run when `claude-review.yml` differs from `main`, so on a PR that bumps it the AI review skips itself (green, `self_workflow`), and this review is the only one the bump gets. <!-- repo-specific: the reviewer workflow -->
+- **`actions/github-script` → the review gate's own file.** `require-pr-review.yml` uses it, so a github-script bump edits the gate's workflow file, and that PR needs a person's approval whoever opened it (Step 6). That's by design, not a bump problem. Also read the notes for changes to `github.paginate`, the `github.rest` surface, or `core.setFailed`, which both the gate and `claude-review.yml` depend on.
+- **`actions/setup-node` and `actions/checkout`** feed `validate_server_json` and `secret_scan` in `ci.yml`. CI runs on the PR and catches a break; note the coupling only when the notes change a default those jobs rely on (Node version resolution, `fetch-depth`, credential persistence).
+
+If the derivation surfaces a coupling not in this list, treat it the same way and report it. The list is examples of the method, not its boundary.
+
+CI (`validate_server_json`, `secret_scan`) runs on the PR and is the backstop for anything that breaks a job, so factor its status in (Step 6) rather than trying to reproduce it. Your review adds what CI can't see: changed defaults and behavior, and the coupling above.
+
+## Step 4 — Workaround-resolution scan
+
+Independent of whether the bumps are safe, a workflow may carry a workaround that exists only until an upstream action fixes something. Find the candidates:
+
+```bash
+grep -rInE "remove (when|once|after)|until .*(fix|release|merge|resolve|land)|drop (when|once)|awaiting .*(fix|release)|blocked (on|by) .*(release|version|upstream)|workaround" .github/ 2>/dev/null
+```
+
+Report only the ones a bump in this PR (or a release now available) actually unblocks, with the `file:line` and which bump resolves them. Don't perform the deletion; propose it.
+
+Also always check the **TruffleHog image**, which nothing bumps. `secret_scan` in `ci.yml` runs `ghcr.io/trufflesecurity/trufflehog:<tag>` from a `run:` block, which no Dependabot ecosystem parses, so it drifts silently and never appears in a bump PR. Read the live tag out of `ci.yml` and compare it against `gh api repos/trufflesecurity/trufflehog/releases/latest -q .tag_name` (unattended: `WebFetch` `https://api.github.com/repos/trufflesecurity/trufflehog/releases/latest` and read `tag_name`). Report the delta on every PR: an out-of-date verified-secret scanner is a weakening gate in a public repo. Report it; don't bump it here.
+
+## Step 5 — Adoption opportunities (rare; most months there are none)
+
+Surface a new action feature only when it is clearly worth someone's time: it retires a custom step in our workflows, moves us off an input or behavior the notes **deprecate** and we use, or fixes a correctness or security problem in how we call the action. Name the `file:line` that would change. Work only from the candidates Step 3 noted in this PR's range. Report at most three. Empty is the expected result. Proposals go in a separate PR, never the Dependabot branch.
+
+## Step 6 — Merge-readiness
+
+```bash
+gh pr checks "$N" --json name,state,bucket | jq -r '.[] | "\(.bucket)\t\(.state)\t\(.name)"'
+```
+
+Report `mergeable`/`mergeStateStatus` from Step 1 plus the check summary.
+- A red `validate_server_json` or `secret_scan` means a bump broke a job: `needs-work`; point at the failing check.
+- `ai-review-results` normally concludes green on a Dependabot PR (it skips). Red means at most `look`; name it.
+- **`require-review` red on a Dependabot PR** means the gate wants a person, for one of two reasons. Either a non-Dependabot commit is on the branch, or the PR changes the gate's own file, `.github/workflows/require-pr-review.yml` (a github-script bump does). The status description says which. Either way it needs a person's approval. That isn't a bump failure, so it doesn't make the verdict `needs-work`, but name it and its reason in the review.
+- Pending checks don't change the verdict. The merge check waits for them separately.
+
+**Unattended:** read `.runner/input/checks.json` (the same `gh pr checks` JSON) and `.runner/input/commits.json`. The check JSON has no "required" flag, so decide by name, as above. Every commit must be authored by Dependabot (`dependabot[bot]`). A commit by anyone else is a person's change riding on the bump, and it means at most `look`. Name the commit.
+
+## Step 7 — Report, post the summary comment & hand off
+
+Per PR, assemble the **findings summary**, a verdict and the evidence behind it, complete enough to stand on its own:
+
+- **Verdict**: `safe to merge` / `merge after a look at <action>` / `needs work` (broken check or a real breaking change). See "What `safe` requires" below.
+- **Per-action line**: `owner/repo from→to (patch/minor/major)` + one clause: the safe-notes summary, or the specific concern. A table is fine when there are several.
+- **Inputs and defaults**: each changed input or default from Step 3 and whether a workflow sets it, or "none changed".
+- **Coupling flags**: any Step 3 hit.
+- **Workaround cleanups**: any Step 4 finding, plus the TruffleHog delta.
+- **Adoption opportunities**: any Step 5 survivor. Omit the section entirely when there are none.
+- **Checks**: green, or the specific failing one, and the `require-review` reason when it's red.
+- **Hand-off**: the one-line "what to do next" from the list below. Interactive only.
+
+**What `safe` requires (both modes).** `safe to merge` is the verdict the unattended runner can merge on, so it needs every one of these. If any fails, the verdict is `merge after a look at <X>`, or `needs work` when a needs-work trigger above applies.
+- Every bump's release notes were read in full for its whole version range. No truncation gap was left unfetched (Step 3), and the bump list was confirmed against the diff (Step 2).
+- No coupling flag (Step 3) is left unresolved, and no action input or default changed (Step 3).
+- Every input the review needed was present and parsed (unattended), the ecosystem has a review path (Step 2), and every commit is Dependabot's (Step 6).
+
+Workaround cleanups and the TruffleHog delta (Step 4) and adoption proposals (Step 5) are follow-ups. They don't lower the verdict.
+
+| Verdict | Heading text | `verdict.json` |
+|---|---|---|
+| safe | `safe to merge` | `safe` |
+| look | `merge after a look at <X>` | `look` |
+| needs work | `needs work` | `needs-work` |
+| conflicting (unattended, Step 1) | no review | `recreate` |
+
+Write the summary to `$SCRATCH/review-$N.md` **once**, then use that same file for both outputs so they're identical: show the user its contents (Read it), then post it.
+
+Lead the body with a marker line (`## Dependabot review — <heading text>`) so it's identifiable. If you're re-reviewing a PR you already commented on, edit that comment instead of stacking a duplicate. Look it up by the marker via the REST API (`gh pr view --json comments` returns GraphQL node IDs, which the REST edit endpoint rejects), and post fresh only when no prior review exists:
+
+```bash
+gh api "repos/OWNER/REPO/issues/$N/comments" --paginate \
+  --jq '.[] | select(.body | startswith("## Dependabot review")) | .id'          # prior review's id, if any
+gh api -X PATCH "repos/OWNER/REPO/issues/comments/<id>" -F body=@"$SCRATCH/review-$N.md"   # found one: edit it
+gh pr comment "$N" --body-file "$SCRATCH/review-$N.md"                            # none: post new
+```
+
+Use `-F` (which reads `@file`), not `-f` (which would post the literal string `@/path/...`).
+
+Then hand off; don't act further unless asked:
+- Clean and green → tell the user it's safe to merge (`gh pr merge "$N" --squash`), their call. If `require-review` is red, it needs an approval from someone allowed to give it first.
+- A failing check needs a fix → say which, and that the fix belongs on the branch only after a person decides to take it.
+- A workaround is now removable, or an adoption proposal survived → offer a separate PR for it.
+
+**Unattended:** skip the `$SCRATCH` file, the comment lookup, the post and the hand-off. Write two files and stop.
+
+1. `.runner/output/review.md`: the findings summary with no Hand-off section. Line 1 must be `## Dependabot review — <heading text>`, followed by a blank line. The dispatcher puts its marker on line 2 and posts or edits the comment. If `.runner/input/prior-review.md` exists, it is the earlier review of this PR. Read it as context, for example to say what changed since then, but write the summary in full.
+2. `.runner/output/verdict.json`, one JSON object:
+   ```json
+   {"pr": N, "head": "<pr.json headRefOid>", "verdict": "safe|look|needs-work", "requested_actions": []}
+   ```
+   `pr` and `head` must match `pr.json` exactly; the dispatcher rejects the output otherwise. The only requested actions in this mode are `dispatch-workflow:<file>` entries from the lane file:
+
+   **Lane-file requirements.** Read the lane file from `main`, where the dispatcher and the merge check read it, not from the working tree: `git show origin/main:.github/dependabot-lane.json`. This repo has none today.
+   - If `main` has no lane file, there are no requirements.
+   - If it doesn't parse, cap the verdict at `look` and say so.
+   - For each `require` entry whose `packages` include an action this PR bumps, add `"dispatch-workflow:<dispatch>"` once and name the entry's `check` in the review.
+   - Ignore `deployHealth`; that's the merge check's.

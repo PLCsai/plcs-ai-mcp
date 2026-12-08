@@ -1,0 +1,208 @@
+name: Require PR review
+
+# Enforces the `require-review` required status check: every PR needs >=1
+# approving review from an allowed approver, with one exception. A PR is exempt
+# when Dependabot opened it, every commit on it is Dependabot's own, and it
+# doesn't change this file. Applies to admins too (no bypass actors).
+#
+# WHAT COUNTS AS DEPENDABOT'S OWN COMMIT. Author login `dependabot[bot]`,
+# committer login `web-flow`, and a verified signature. Who opened the PR is not
+# enough: anyone with push access can add a commit to a Dependabot branch, and
+# that commit must not merge unreviewed. So a Dependabot PR with any other
+# commit on it (a fix-up, a rebase done locally) needs an approval like any PR.
+#
+# WHO CAN APPROVE. Never the PR author (GitHub blocks self-approval too). On a
+# Dependabot PR, also never the author or committer of a non-Dependabot commit
+# on it: whoever pushed the change that brought the approval back can't approve
+# it themselves. `web-flow` is GitHub's committer for web edits and is ignored.
+# On a person's PR, anyone but the PR author can approve; excluding every
+# co-committer would leave a two-maintainer repo with no one able to approve.
+#
+# A CHANGE TO THIS FILE ALWAYS NEEDS A PERSON, from any author, Dependabot
+# included (a pin bump of the action below is the common case). A rename or a
+# delete counts: the file list is matched on both `filename` and
+# `previous_filename`.
+#
+# THREAT MODEL: HONEST MISTAKES, NOT MALICE. The gate assumes an honest team,
+# human or model. It does not stop a determined insider: for `pull_request`
+# events this workflow runs from the PR's merge ref, so a PR can edit this file,
+# or add a workflow that posts `require-review` itself, and the ruleset accepts
+# that status from any workflow. That is accepted. The self-path rule above
+# exists so an honest edit to the gate, such as a Dependabot pin bump, still gets
+# a person's look. Recorded in Linear RD-1237's Decisions (2026-12-08).
+#
+# FAILS CLOSED, WITHOUT WEDGING. If the PR's files or commits can't be read, it
+# posts `error` and fails the job, so a re-run clears it. A PR with 250 or more
+# commits (the most `pulls.listCommits` returns) needs an approval. Right after
+# a push the commit list can briefly lag the head, so it retries 3 times, 5 s
+# apart, before posting `error`.
+#
+# FORK PRs. GitHub gives a run triggered from a fork a read-only token in a
+# public repo, so this job can't post the status there and fails. The PR stays
+# blocked; a maintainer pushes its commits to a branch in this repo and opens
+# the PR from that.
+#
+# Approvals are counted as each reviewer's latest terminal review (APPROVED,
+# CHANGES_REQUESTED or DISMISSED); COMMENTED reviews don't clobber an approval.
+# The ruleset's `dismiss_stale_reviews_on_push` turns an approval into DISMISSED
+# when new commits land, and the `dismissed` event re-runs this job.
+#
+# This reports the `require-review` result as a COMMIT STATUS (via the Statuses
+# API), not as this job's own check-run conclusion. That is deliberate: the gate
+# runs on both `pull_request` (code push, usually before approval => failure)
+# and `pull_request_review` (approval => success), and commit statuses are
+# last-write-wins per context, so the later success cleanly OVERWRITES the
+# earlier failure on the same commit. Check runs do NOT dedupe by name across
+# trigger events, so a stale pre-approval failure would block the merge forever
+# even after approval. The ruleset's required check `require-review` is this
+# commit status; this workflow's own job (`compute-review-status`) is NOT
+# required — it only exists to write that status.
+#
+# Auth is the default GITHUB_TOKEN: contents + pull-requests read, statuses
+# write (set below) — no extra secrets.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed, edited]
+
+# A COMMENTED review can't change the verdict (the script ignores it), so it gets
+# a group of its own and the job is skipped. In the PR's group, review-thread
+# replies posted right after a push would cancel that push's `pull_request` run,
+# leaving a cancelled check run on the head commit that no later run replaces.
+# Skipping is safe: nothing that decides the verdict changes in a comment-only
+# review.
+concurrency:
+  group: ${{ github.event.review.state == 'commented' && format('require-pr-review-noop-{0}', github.run_id) || format('require-pr-review-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  compute-review-status:
+    name: compute-review-status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Skip drafts: a draft can't be merged, so the require-review status isn't
+    # needed until the PR is readied (ready_for_review recomputes it on a
+    # non-draft head). This job carries no required check of its own — the
+    # commit status it writes is the required one — so skipping is free.
+    # `github.event.pull_request.draft` is present on both pull_request and
+    # pull_request_review payloads, so this guards every trigger.
+    if: github.event.pull_request.draft == false && github.event.review.state != 'commented'
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const SELF_PATH = '.github/workflows/require-pr-review.yml';
+            const STATUS_CONTEXT = 'require-review';
+            const DEPENDABOT = 'dependabot[bot]';
+            const WEB_FLOW = 'web-flow';
+            const COMMIT_CAP = 250; // pulls.listCommits returns at most 250 commits
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const pr = context.payload.pull_request;
+            const sha = pr.head.sha;
+            const loginOf = (u) => (u?.login || '').toLowerCase();
+            const author = loginOf(pr.user);
+
+            const setStatus = (state, description) =>
+              github.rest.repos.createCommitStatus({
+                owner, repo, sha, context: STATUS_CONTEXT, state,
+                description: description.slice(0, 140),
+              });
+
+            let files;
+            try {
+              files = await github.paginate(github.rest.pulls.listFiles, {
+                owner, repo, pull_number: pr.number, per_page: 100,
+              });
+            } catch (e) {
+              await setStatus('error', `Cannot list this PR's files (${e.status ?? '?'})`);
+              core.setFailed(`Cannot list this PR's files (${e.status ?? '?'}: ${e.message}). Failing closed.`);
+              return;
+            }
+            const touched = (path) => files.some((f) => f.filename === path || f.previous_filename === path);
+            const touchesSelf = touched(SELF_PATH);
+
+            // Only a Dependabot PR can be exempt, so only its commits need reading.
+            // Right after a push the list can briefly lag the head, so retry
+            // before failing closed.
+            const isDependabotPr = author === DEPENDABOT;
+            let commits = [];
+            if (isDependabotPr) {
+              for (let attempt = 1; ; attempt++) {
+                try {
+                  commits = await github.paginate(github.rest.pulls.listCommits, {
+                    owner, repo, pull_number: pr.number, per_page: 100,
+                  });
+                } catch (e) {
+                  await setStatus('error', `Cannot list this PR's commits (${e.status ?? '?'})`);
+                  core.setFailed(`Cannot list this PR's commits (${e.status ?? '?'}: ${e.message}). Failing closed.`);
+                  return;
+                }
+                if (commits.length >= COMMIT_CAP || commits.at(-1)?.sha === sha) break;
+                if (attempt === 3) {
+                  await setStatus('error', 'The commit list does not reach the PR head; re-run this job.');
+                  core.setFailed('The commit list does not end at the PR head after 3 tries. Failing closed.');
+                  return;
+                }
+                await new Promise((r) => setTimeout(r, 5000));
+              }
+            }
+            const overCap = commits.length >= COMMIT_CAP;
+
+            const isDependabotCommit = (c) =>
+              loginOf(c.author) === DEPENDABOT && loginOf(c.committer) === WEB_FLOW &&
+              c.commit?.verification?.verified === true;
+            const foreign = commits.filter((c) => !isDependabotCommit(c));
+
+            if (isDependabotPr && !overCap && foreign.length === 0 && !touchesSelf) {
+              await setStatus('success', 'Dependabot-only PR: every commit is Dependabot\'s own.');
+              core.info(`No review required: all ${commits.length} commit(s) are Dependabot's own.`);
+              return;
+            }
+
+            const reasons = [];
+            if (!isDependabotPr) reasons.push('not a Dependabot PR');
+            if (foreign.length) reasons.push(`non-Dependabot commit ${foreign.map((c) => c.sha.slice(0, 7)).join(', ')}`);
+            if (overCap) reasons.push(`${COMMIT_CAP}+ commits, too many to check`);
+            if (touchesSelf) reasons.push(`modifies ${SELF_PATH}`);
+
+            // Whoever wrote a commit that brought the approval back can't approve it.
+            const excluded = new Set([author]);
+            for (const c of foreign) {
+              for (const l of [loginOf(c.author), loginOf(c.committer)]) {
+                if (l && l !== WEB_FLOW) excluded.add(l);
+              }
+            }
+
+            const reviews = await github.paginate(github.rest.pulls.listReviews, {
+              owner, repo, pull_number: pr.number, per_page: 100,
+            });
+
+            // Latest terminal review state per reviewer, skipping excluded logins.
+            // COMMENTED reviews are ignored so they don't clobber an approval.
+            const latest = new Map();
+            for (const r of reviews) {
+              const login = loginOf(r.user);
+              if (!login || excluded.has(login)) continue;
+              if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED' || r.state === 'DISMISSED') {
+                latest.set(login, r.state);
+              }
+            }
+            const approvers = [...latest.entries()].filter(([, s]) => s === 'APPROVED').map(([u]) => u);
+
+            const why = reasons.join('; ');
+            const who = [...excluded].join(', ');
+            if (approvers.length > 0) {
+              await setStatus('success', `Approved by ${approvers.join(', ')} (${why}).`);
+              core.info(`Review required (${why}); approved by ${approvers.join(', ')}. Excluded approvers: ${who}.`);
+            } else {
+              await setStatus('failure', `Needs an approving review from another user (${why}).`);
+              core.info(`Review required (${why}); no qualifying approval yet. Excluded approvers: ${who}.`);
+            }
