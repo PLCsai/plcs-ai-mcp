@@ -2,3 +2,5 @@
 .claude/worktrees/
 # Per-machine Claude Code permission settings; never commit
 .claude/settings.local.json
+# eng-automation judge inputs/outputs (/review-dependabot-pr --unattended)
+/.runner/
