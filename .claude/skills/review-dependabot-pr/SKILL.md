@@ -25,8 +25,9 @@ This repo holds a README and the MCP registry manifest (`server.json`); its only
   | `action-defaults.txt` | the `action.yml` fetch in Step 3 | Step 3 |
   | `checks.json`, `commits.json` | `gh pr checks` | Step 6 |
   | `prior-review.md` (only when one exists) | the comment lookup | Step 7, as context |
+  | `reruns.json` (`rerunnable`: the failed checks you may ask to re-run; `rerun_on_this_head`: the re-runs the runner already made on this head) | — | Step 6 |
 
-  **Fail closed.** If an input that a step needs is missing or doesn't parse, that step can't be confirmed: name the gap in the review and cap the verdict at `look` (see "What `safe` requires", Step 7). The exception is Step 1's guard, which writes nothing at all.
+  **Fail closed.** If an input that a step needs is missing or doesn't parse, that step can't be confirmed: name the gap in the review and cap the verdict at `look` (see "What `safe` requires", Step 7). The exception is Step 1's guard, which writes nothing at all. `reruns.json` is advisory: it adds evidence, and isn't required. A missing one, or one that holds an `error` field, is a gap to name in the review, not a cap.
 
 ## Step 1 — Resolve the target PR(s)
 
@@ -135,15 +136,18 @@ Report `mergeable`/`mergeStateStatus` from Step 1 plus the check summary.
 
 **Unattended:** read `.runner/input/checks.json` (the same `gh pr checks` JSON) and `.runner/input/commits.json`. The check JSON has no "required" flag, so decide by name, as above. Every commit must be Dependabot's own, by the same definition the review gate uses: author login `dependabot[bot]`, committer login `web-flow`, and a verified signature. Any other commit is a person's change riding on the bump, and it means at most `look`. Name the commit. If `commits.json` lacks the committer or the verification for a commit, that commit can't be confirmed as Dependabot's: cap at `look` and name the gap.
 
+- A failed check whose log shows a cause outside the change may be a flake: a runner disk or out-of-space error, a 5xx from a package or container registry, a network fetch that failed or timed out. The log is its file in `.runner/input/check-logs/`; match on each file's `check:` line. If its name is in `reruns.json` `rerunnable`, add `"rerun-failed:<name>"` to `requested_actions`, with the name exactly as `checks.json` has it. The dispatcher then re-runs the check, discards this review without posting it, and judges the PR again once the check finishes. Write the review as you would without the request, since it is posted if the re-run can't start. Don't request one for a test, lint, type or build error, or for a log that shows no clear cause: judge those as they stand. A name not in `rerunnable` can't be re-run, and the request is rejected: either it was already re-run on this head (`rerun_on_this_head`), and failing again makes it more likely real, or it isn't an Actions job, or its run is still in progress.
+- A cancelled, timed-out or never-started check was cut short, and says nothing about the bump. The dispatcher re-runs it once per head before the review. One still cut short in `checks.json` was cut short again after that re-run (`rerun:<name>` in `rerun_on_this_head`): judge it as a failing check, and say it was cut short twice.
+
 ## Step 7 — Report, post the summary comment & hand off
 
 Per PR, assemble the **findings summary**, a verdict and the evidence behind it, complete enough to stand on its own:
 
 - **Verdict**: `safe to merge` / `merge after a look at <action>` / `needs work` (broken check or a real breaking change). See "What `safe` requires" below.
+- **Proposed follow-up**: directly under the verdict paragraph, one line per change this review proposes for a separate PR: a Step 4 workaround cleanup (`file:line` → which bump unblocks it), a TruffleHog image bump when Step 4 finds the tag behind the latest release (`ci.yml:line` current → latest), a Step 5 adoption proposal (its detail stays under Adoption opportunities), or another change the bump calls for outside this branch. Omit the section entirely when there are none.
 - **Per-action line**: `owner/repo from→to (patch/minor/major)` + one clause: the safe-notes summary, or the specific concern. A table is fine when there are several.
 - **Inputs and defaults**: each changed input or default from Step 3 and whether a workflow sets it, or "none changed".
 - **Coupling flags**: any Step 3 hit.
-- **Workaround cleanups**: any Step 4 finding, plus the TruffleHog delta.
 - **Adoption opportunities**: any Step 5 survivor. Omit the section entirely when there are none.
 - **Checks**: green, or the specific failing one, and the `require-review` reason when it's red.
 - **Hand-off**: the one-line "what to do next" from the list below. Interactive only.
@@ -153,7 +157,7 @@ Per PR, assemble the **findings summary**, a verdict and the evidence behind it,
 - No coupling flag (Step 3) is left unresolved, and no action input or default changed (Step 3).
 - Every input the review needed was present and parsed (unattended), the ecosystem has a review path (Step 2), and every commit is Dependabot's (Step 6).
 
-Workaround cleanups and the TruffleHog delta (Step 4) and adoption proposals (Step 5) are follow-ups. They don't lower the verdict.
+Workaround cleanups and a TruffleHog image behind the latest release (Step 4) and adoption proposals (Step 5) are follow-ups. They go under Proposed follow-up and don't lower the verdict.
 
 | Verdict | Heading text | `verdict.json` |
 |---|---|---|
@@ -185,9 +189,9 @@ Then hand off; don't act further unless asked:
 1. `.runner/output/review.md`: the findings summary with no Hand-off section. Line 1 must be `## Dependabot review — <heading text>`, followed by a blank line. The dispatcher puts its marker on line 2 and posts or edits the comment. If `.runner/input/prior-review.md` exists, it is the earlier review of this PR. Read it as context, for example to say what changed since then, but write the summary in full.
 2. `.runner/output/verdict.json`, one JSON object:
    ```json
-   {"pr": N, "head": "<pr.json headRefOid>", "verdict": "safe|look|needs-work", "requested_actions": []}
+   {"pr": N, "head": "<pr.json headRefOid>", "verdict": "safe|look|needs-work", "requested_actions": [], "follow_ups": []}
    ```
-   `pr` and `head` must match `pr.json` exactly; the dispatcher rejects the output otherwise. The only requested actions in this mode are `dispatch-workflow:<file>` entries from the lane file:
+   `pr` and `head` must match `pr.json` exactly; the dispatcher rejects the output otherwise. `follow_ups` holds one plain-text line per entry under Proposed follow-up, in the same order; leave it out, or empty, when the review has none. The runner labels the PR and names them in its notification; it doesn't act on them, and they don't change the verdict. The only requested actions in this mode are `rerun-failed:<check>` (Step 6; any verdict) and `dispatch-workflow:<file>` entries from the lane file:
 
    **Lane-file requirements.** Read the lane file from `main`, where the dispatcher and the merge check read it, not from the working tree: `git show origin/main:.github/dependabot-lane.json`. This repo has none today.
    - If `main` has no lane file, there are no requirements.
