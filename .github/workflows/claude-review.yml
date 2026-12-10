@@ -53,8 +53,10 @@ name: AI Code Review
 #                        evidence even when inline comments exist.
 #     failure (red)    = the diff is too large to review well (split the PR — the ONE
 #                        skip that blocks, so an oversize diff can't bypass review),
-#                        the action errored, OR the PR is a DRAFT (fail-closed — see
-#                        below). Investigate the first two; a draft clears on ready.
+#                        the action errored, the action returned without running the
+#                        model (see "Require a completed review"), OR the PR is a
+#                        DRAFT (fail-closed — see below). Investigate the first
+#                        three; a draft clears on ready.
 #     cancelled        = a job-level timeout or a concurrency supersede. A supersede
 #                        is harmless (its SHA is no longer head; the newer push gets
 #                        its own verdict); a timeout leaves the head SHA's required
@@ -430,6 +432,7 @@ jobs:
             core.setOutput('text', items.length ? items.join('\n') : '(none)');
 
       - name: Claude review
+        id: review
         if: steps.size.outputs.proceed == 'true'
         uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
         with:
@@ -499,13 +502,29 @@ jobs:
             --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Grep,Glob,Read"
             --disallowedTools "Edit,Write,Bash(git push:*),Bash(git commit:*)"
 
+      - name: Require a completed review
+        # The action can end its step green without running the model: it returns
+        # early when this branch's copy of this workflow differs from main's
+        # (its workflow-validation check), for a refused fork, or when it finds no
+        # trigger. It sets `conclusion` only after a model run, so an empty one
+        # means nothing was reviewed. Fail here so that can't pass as a clean
+        # review, and so no fingerprint is written for a diff nobody read (the
+        # next push would otherwise debounce against it as "unchanged").
+        if: ${{ success() && steps.size.outputs.proceed == 'true' && steps.review.outputs.conclusion != 'success' }}
+        env:
+          CONCLUSION: ${{ steps.review.outputs.conclusion }}
+        run: |
+          echo "::error title=AI review did not run::The Claude review step finished without reviewing this PR (conclusion: '${CONCLUSION:-none}'). Most likely this branch's .github/workflows/claude-review.yml differs from main's, which the action refuses to run under: rebase onto main and push. The Claude review step's log names the reason."
+          exit 1
+
       - name: Record review fingerprint
-        # Runs only when a review actually ran and succeeded. Counts the claude[bot]
+        # Runs only when a review actually ran and succeeded (the step above fails
+        # the job otherwise; the `conclusion` check repeats it here). Counts the claude[bot]
         # inline findings on this commit by severity tag and records them (with the
         # diff fingerprint) on the non-required `ai-review-findings` status. The
         # job's own success is the passing verdict — findings never turn it red (see
         # the file header).
-        if: ${{ success() && steps.size.outputs.proceed == 'true' }}
+        if: ${{ success() && steps.size.outputs.proceed == 'true' && steps.review.outputs.conclusion == 'success' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
