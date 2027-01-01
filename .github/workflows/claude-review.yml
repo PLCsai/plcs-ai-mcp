@@ -434,7 +434,7 @@ jobs:
       - name: Claude review
         id: review
         if: steps.size.outputs.proceed == 'true'
-        uses: anthropics/claude-code-action@b316733c35db57a22f891345e735bf74e2ed4ac8 # v1.0.291
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           claude_code_oauth_token: ${{ secrets.CODE_REVIEW_CLAUDE_CODE_OAUTH_TOKEN }}
           # One comment, updated in place across pushes (needs claude[bot] auth,
